@@ -1,0 +1,28 @@
+name: Publish previously built Q2 image
+on:
+  push:
+    branches: [exam-publish-q2]
+    paths: [.github/workflows/exam-q2-image.yml]
+permissions:
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      SOURCE: asia-northeast3-docker.pkg.dev/kimjunseok-exam-20180360/kimjunseok-repo/todo-gemini-agent-final@sha256:9270b8000dce01a69ebb8ef71219e60e7f0dbfc8afd252a57557f0cdba8a337d
+      TARGET: ghcr.io/rest-point/todo-gemini-agent-final:final-20180360
+    steps:
+      - name: Pull the previously built amd64 image, retag, and push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker pull --platform linux/amd64 "$SOURCE"
+          docker tag "$SOURCE" "$TARGET"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$TARGET"
+      - name: Verify registry manifest matches the source digest
+        run: |
+          digest=$(docker buildx imagetools inspect "$TARGET" --format '{{.Manifest.Digest}}')
+          printf 'GHCR manifest digest: %s\n' "$digest"
+          test "$digest" = "${SOURCE##*@}"
