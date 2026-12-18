@@ -1,0 +1,99 @@
+name: secure-build-publish
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 0 * * 1' # 09:00 KST on Monday
+
+permissions:
+  contents: read
+
+env:
+  GH_IMAGE: ghcr.io/rest-point/todo-gemini-agent-final
+  AR_HOST: asia-northeast3-docker.pkg.dev
+  AR_IMAGE: asia-northeast3-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_AR_REPO }}/todo-gemini-agent-final
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Backend tests
+        working-directory: backend
+        env:
+          SQLITE_DB_LOCATION: ${{ runner.temp }}/exam-tests.db
+        run: |
+          pip install -r requirements.txt
+          python -m pytest -q
+      - name: Frontend type check and build
+        working-directory: client
+        run: |
+          npm ci
+          npm run build
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build one AMD64 image and smoke-test it
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --load --provenance=false \
+            -f Dockerfile-20180360 -t "$GH_IMAGE:$GITHUB_SHA" .
+          trap 'docker rm -f exam-smoke >/dev/null' EXIT
+          docker run -d --name exam-smoke -p 127.0.0.1:13000:3000 "$GH_IMAGE:$GITHUB_SHA"
+          curl --fail --retry 20 --retry-connrefused --retry-delay 2 http://127.0.0.1:13000/api/greeting
+          curl --fail --silent http://127.0.0.1:13000/ | grep -E 'Todo App|Final-20180360'
+      - id: google-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.AR_HOST }}
+          username: oauth2accesstoken
+          password: ${{ steps.google-auth.outputs.access_token }}
+      - name: Publish and verify both digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh_ref="$GH_IMAGE:$GITHUB_SHA"
+          ar_ref="$AR_IMAGE:$GITHUB_SHA"
+          docker tag "$gh_ref" "$ar_ref"
+          docker push "$gh_ref"
+          docker push "$ar_ref"
+          gh_digest=$(docker buildx imagetools inspect "$gh_ref" | awk '/^Digest:/ {print $2}')
+          ar_digest=$(docker buildx imagetools inspect "$ar_ref" | awk '/^Digest:/ {print $2}')
+          [[ "$gh_digest" =~ ^sha256:[0-9a-f]{64}$ && "$gh_digest" == "$ar_digest" ]]
+          printf 'image digest = %s\n' "$ar_digest"
+          printf '%s\n' "$gh_ref" "$ar_ref" >> "$GITHUB_STEP_SUMMARY"
