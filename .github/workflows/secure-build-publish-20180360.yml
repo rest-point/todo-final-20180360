@@ -63,9 +63,16 @@ jobs:
           docker buildx build --platform linux/amd64 --load --provenance=false \
             -f Dockerfile-20180360 -t "$GH_IMAGE:$GITHUB_SHA" .
           trap 'docker rm -f exam-smoke >/dev/null' EXIT
-          docker run -d --name exam-smoke -p 127.0.0.1:13000:3000 "$GH_IMAGE:$GITHUB_SHA"
-          curl --fail --retry 20 --retry-connrefused --retry-delay 2 http://127.0.0.1:13000/api/greeting
-          curl --fail --silent http://127.0.0.1:13000/ | grep -E 'Todo App|Final-20180360'
+          docker run -d --name exam-smoke "$GH_IMAGE:$GITHUB_SHA"
+          for attempt in {1..30}; do
+            if [[ $(docker inspect --format '{{.State.Health.Status}}' exam-smoke) == healthy ]]; then
+              docker exec exam-smoke python -c 'from urllib.request import urlopen; assert b"Todo App" in urlopen("http://127.0.0.1:3000/", timeout=4).read()'
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs exam-smoke
+          exit 1
       - id: google-auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
